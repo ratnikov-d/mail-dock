@@ -4,6 +4,19 @@
 
 Готовый файл: `target\release\mail-dock.exe`.
 
+## Скриншоты
+
+<table>
+<tr>
+<td><img src="screenshots/settings-light.png" alt="Настройки, светлая тема" width="400"></td>
+<td><img src="screenshots/settings-dark.png" alt="Настройки, тёмная тема" width="400"></td>
+</tr>
+</table>
+
+Виджет на панели задач:
+
+<img src="screenshots/widget-taskbar.png" alt="Виджет на панели задач" width="370">
+
 ## Первый запуск
 
 1. Запустите `mail-dock.exe`.
