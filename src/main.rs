@@ -188,6 +188,7 @@ const CLASS_WIDGET: &str = "MailDockWidget";
 const CLASS_SETTINGS: &str = "MailDockSettings";
 const CLASS_POPUP: &str = "MailDockMailPopup";
 const CLASS_TIP: &str = "MailDockTip";
+const CLASS_DROPDOWN: &str = "MailDockDropdown";
 
 static CORE: OnceLock<Arc<App>> = OnceLock::new();
 static DPI: AtomicIsize = AtomicIsize::new(96);
@@ -446,6 +447,10 @@ thread_local! {
     static POPUP_VIS_LAST: Cell<Option<Instant>> = Cell::new(None);
     static POPUP_CLOSING: Cell<bool> = Cell::new(false);
     static POPUP_BASE_Y: Cell<i32> = Cell::new(0);
+    static DD_ITEMS: RefCell<Vec<(String, bool)>> = RefCell::new(Vec::new());
+    static DD_HOVER: Cell<i32> = Cell::new(0);
+    static DD_RESULT: Cell<i32> = Cell::new(-2);
+    static DD_FOCUS_BACK: Cell<isize> = Cell::new(0);
     static MENU_OPEN: Cell<bool> = Cell::new(false);
 }
 
@@ -1037,20 +1042,28 @@ fn tray_notify_rect() -> Option<RECT> {
     }
 }
 
+unsafe extern "system" fn collect_taskbar_child(h: HWND, l: LPARAM) -> BOOL {
+    let v = &mut *(l as *mut Vec<HWND>);
+    v.push(h);
+    1
+}
+
 fn taskbar_strip_rects(tray: HWND) -> Vec<RECT> {
     let mut out = Vec::new();
     if tray.is_null() {
         return out;
     }
     unsafe {
-        let cls = wide("BatteryHub.Taskbar.Strip");
-        let mut child: HWND = null_mut();
-        loop {
-            child = FindWindowExW(tray, child, cls.as_ptr(), null());
-            if child.is_null() {
-                break;
-            }
+        let mut kids: Vec<HWND> = Vec::new();
+        EnumChildWindows(tray, Some(collect_taskbar_child), &mut kids as *mut Vec<HWND> as LPARAM);
+        for child in kids {
             if IsWindowVisible(child) == 0 {
+                continue;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetClassNameW(child, buf.as_mut_ptr(), buf.len() as i32);
+            let name = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if !name.ends_with(".Taskbar.Strip") {
                 continue;
             }
             let mut r: RECT = zeroed();
@@ -2045,51 +2058,288 @@ fn show_menu_ex(owner: HWND, x: i32, y: i32, flags: u32) {
     }
 }
 
+fn paint_dropdown(hwnd: HWND) {
+    let th = theme();
+    let items = DD_ITEMS.with(|v| v.borrow().clone());
+    let hover = DD_HOVER.with(|c| c.get());
+    unsafe {
+        let mut ps: PAINTSTRUCT = zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc: RECT = zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right, rc.bottom);
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, w, h);
+        let old = SelectObject(mem, bmp as HGDIOBJ);
+        fill_round_rect_grad(mem, RECT { left: 0, top: 0, right: w, bottom: h }, px(12), th.card_top, th.card_bottom, th.border, 1);
+        let pad = px(6);
+        let row_h = px(34);
+        for (i, (text, checked)) in items.iter().enumerate() {
+            let top = pad + i as i32 * row_h;
+            let row = RECT { left: px(4), top, right: w - px(4), bottom: top + row_h };
+            if i as i32 == hover {
+                fill_round_rect(mem, row, px(8), th.hover, th.hover, 1);
+            }
+            if *checked {
+                let pen = CreatePen(PS_SOLID, px(2).max(2), th.accent);
+                let op = SelectObject(mem, pen as HGDIOBJ);
+                let x = px(16);
+                let cy = (top + top + row_h) / 2;
+                let _ = MoveToEx(mem, x, cy, null_mut());
+                let _ = LineTo(mem, x + px(4), cy + px(5));
+                let _ = LineTo(mem, x + px(12), cy - px(5));
+                SelectObject(mem, op);
+                let _ = DeleteObject(pen as HGDIOBJ);
+            }
+            gdi_text(
+                mem,
+                text,
+                13,
+                FW_NORMAL as i32,
+                th.text,
+                RECT { left: px(36), top, right: w - px(12), bottom: top + row_h },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        let _ = SelectObject(mem, old);
+        let _ = DeleteObject(bmp as HGDIOBJ);
+        let _ = DeleteDC(mem);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn dd_finish(hwnd: HWND, result: i32) {
+    DD_RESULT.with(|c| c.set(result));
+    unsafe {
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn dd_index_at(hwnd: HWND, y: i32) -> i32 {
+    let mut rc: RECT = unsafe { zeroed() };
+    unsafe {
+        GetClientRect(hwnd, &mut rc);
+    }
+    let pad = px(6);
+    let row_h = px(34);
+    let n = DD_ITEMS.with(|v| v.borrow().len()) as i32;
+    if y < pad {
+        return -1;
+    }
+    let idx = (y - pad) / row_h;
+    if idx >= 0 && idx < n {
+        idx
+    } else {
+        -1
+    }
+}
+
+unsafe extern "system" fn dropdown_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            paint_dropdown(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_MOUSEMOVE => {
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let idx = dd_index_at(hwnd, y);
+            if idx >= 0 && DD_HOVER.with(|c| c.replace(idx)) != idx {
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            if x >= 0 && x < rc.right && y >= 0 && y < rc.bottom {
+                let idx = dd_index_at(hwnd, y);
+                if idx >= 0 {
+                    dd_finish(hwnd, idx);
+                    return 0;
+                }
+            }
+            dd_finish(hwnd, -1);
+            0
+        }
+        WM_RBUTTONDOWN => {
+            dd_finish(hwnd, -1);
+            0
+        }
+        WM_KEYDOWN => {
+            let n = DD_ITEMS.with(|v| v.borrow().len()) as i32;
+            let cur = DD_HOVER.with(|c| c.get()).clamp(0, (n - 1).max(0));
+            let next = match wparam as u16 {
+                VK_ESCAPE => {
+                    dd_finish(hwnd, -1);
+                    return 0;
+                }
+                VK_RETURN => {
+                    dd_finish(hwnd, cur);
+                    return 0;
+                }
+                VK_UP => (cur - 1 + n) % n,
+                VK_DOWN => (cur + 1) % n,
+                VK_HOME => 0,
+                VK_END => n - 1,
+                _ => cur,
+            };
+            if next != cur {
+                DD_HOVER.with(|c| c.set(next));
+                let _ = InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_DESTROY => {
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn show_dropdown(owner: HWND, r: RECT, items: Vec<(String, bool)>, current: usize) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut maxw = 0i32;
+    for (text, _) in &items {
+        maxw = maxw.max(unsafe { measure_text_width(text, 13, FW_NORMAL as i32) });
+    }
+    let minw = (r.right - r.left).max(px(150));
+    let w = (maxw + px(54)).max(minw).min(px(460));
+    let row_h = px(34);
+    let h = items.len() as i32 * row_h + px(12);
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let mut pt = POINT { x: r.left, y: r.bottom + px(4) };
+    unsafe {
+        ClientToScreen(owner, &mut pt);
+    }
+    let mut x = pt.x;
+    if x + w > sw - px(8) {
+        x = (sw - w - px(8)).max(px(8));
+    }
+    let mut y = pt.y;
+    if y + h > sh - px(8) {
+        let mut top = POINT { x: r.left, y: r.top - px(4) };
+        unsafe {
+            ClientToScreen(owner, &mut top);
+        }
+        y = (top.y - h).max(px(8));
+    }
+    x = x.clamp(px(8), (sw - w - px(8)).max(px(8)));
+    y = y.clamp(px(8), (sh - h - px(8)).max(px(8)));
+    let cur = current.min(items.len() - 1);
+    DD_ITEMS.with(|v| *v.borrow_mut() = items);
+    DD_HOVER.with(|c| c.set(cur as i32));
+    DD_RESULT.with(|c| c.set(-2));
+    let prev_focus = unsafe { GetFocus() };
+    DD_FOCUS_BACK.with(|c| c.set(prev_focus as isize));
+    let hwnd = unsafe {
+        let hinst = GetModuleHandleW(null());
+        let cls = wide(CLASS_DROPDOWN);
+        let title = wide("MailDock");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, px(24), px(24));
+        if !rgn.is_null() {
+            SetWindowRgn(hwnd, rgn, 1);
+        }
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corner as *const i32 as *const c_void,
+            4,
+        );
+        ShowWindow(hwnd, SW_SHOWNA);
+        let _ = SetFocus(hwnd);
+        SetCapture(hwnd);
+        hwnd
+    };
+    let mut msg: MSG = unsafe { zeroed() };
+    loop {
+        let ok = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
+        if ok <= 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if DD_RESULT.with(|c| c.get()) != -2 {
+            break;
+        }
+    }
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            let _ = DestroyWindow(hwnd);
+        }
+        let pf = hwnd_from(DD_FOCUS_BACK.with(|c| c.get()));
+        if !pf.is_null() && IsWindow(pf) != 0 {
+            let _ = SetFocus(pf);
+        }
+    }
+    let res = DD_RESULT.with(|c| c.get());
+    if res >= 0 {
+        Some(res as usize)
+    } else {
+        None
+    }
+}
+
 fn show_theme_menu(owner: HWND, r: RECT, current: u8) -> Option<u8> {
     let labels = [
         tr("Как в системе", "System"),
         tr("Светлая", "Light"),
         tr("Тёмная", "Dark"),
     ];
-    let mut m = PopupMenu::new();
-    for (i, label) in labels.iter().enumerate() {
-        m.item(i + 1, label, (i as u8) == current, false);
-    }
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if (1..=3).contains(&cmd) {
-        Some((cmd - 1) as u8)
-    } else {
-        None
-    }
+    let items: Vec<(String, bool)> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.to_string(), i as u8 == current))
+        .collect();
+    show_dropdown(owner, r, items, current as usize).map(|i| i as u8)
 }
 
 fn pick_anchor(owner: HWND, r: RECT, current: usize) -> Option<usize> {
-    let mut m = PopupMenu::new();
-    for (i, (key, _)) in ANCHORS.iter().enumerate() {
-        m.item(i + 1, anchor_text(key), i == current, false);
-    }
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if cmd >= 1 && (cmd as usize) <= ANCHORS.len() {
-        Some((cmd - 1) as usize)
-    } else {
-        None
-    }
+    let items: Vec<(String, bool)> = ANCHORS
+        .iter()
+        .enumerate()
+        .map(|(i, (key, _))| (anchor_text(key).to_string(), i == current))
+        .collect();
+    show_dropdown(owner, r, items, current)
 }
 
 fn pick_click_action(owner: HWND, r: RECT, current: usize) -> Option<usize> {
-    let mut m = PopupMenu::new();
-    for i in 0..CLICK_ACTIONS.len() {
-        m.item(i + 1, click_action_label(i), i == current, false);
-    }
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if cmd >= 1 && (cmd as usize) <= CLICK_ACTIONS.len() {
-        Some((cmd - 1) as usize)
-    } else {
-        None
-    }
+    let items: Vec<(String, bool)> = (0..CLICK_ACTIONS.len())
+        .map(|i| (click_action_label(i).to_string(), i == current))
+        .collect();
+    show_dropdown(owner, r, items, current)
 }
 
 fn mail_style_index(mode: &str) -> usize {
@@ -2100,17 +2350,10 @@ fn mail_style_index(mode: &str) -> usize {
 }
 
 fn pick_mail_style(owner: HWND, r: RECT, current: usize) -> Option<usize> {
-    let mut m = PopupMenu::new();
-    for i in 0..MAIL_STYLES.len() {
-        m.item(i + 1, mail_style_label(i), i == current, false);
-    }
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if cmd >= 1 && (cmd as usize) <= MAIL_STYLES.len() {
-        Some((cmd - 1) as usize)
-    } else {
-        None
-    }
+    let items: Vec<(String, bool)> = (0..MAIL_STYLES.len())
+        .map(|i| (mail_style_label(i).to_string(), i == current))
+        .collect();
+    show_dropdown(owner, r, items, current)
 }
 
 fn notify_mode_index(mode: &str) -> usize {
@@ -2122,46 +2365,27 @@ fn notify_mode_index(mode: &str) -> usize {
 }
 
 fn pick_notify_mode(owner: HWND, r: RECT, current: usize) -> Option<usize> {
-    let mut m = PopupMenu::new();
-    for i in 0..NOTIFY_MODES.len() {
-        m.item(i + 1, notify_mode_label(i), i == current, false);
-    }
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if cmd >= 1 && (cmd as usize) <= NOTIFY_MODES.len() {
-        Some((cmd - 1) as usize)
-    } else {
-        None
-    }
+    let items: Vec<(String, bool)> = (0..NOTIFY_MODES.len())
+        .map(|i| (notify_mode_label(i).to_string(), i == current))
+        .collect();
+    show_dropdown(owner, r, items, current)
 }
 
 fn pick_language(owner: HWND, r: RECT, current: usize) -> Option<usize> {
-    let mut m = PopupMenu::new();
-    m.item(1, "Русский", current == 0, false);
-    m.item(2, "English", current == 1, false);
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if cmd == 1 {
-        Some(0)
-    } else if cmd == 2 {
-        Some(1)
-    } else {
-        None
-    }
+    let items = vec![
+        ("Русский".to_string(), current == 0),
+        ("English".to_string(), current == 1),
+    ];
+    show_dropdown(owner, r, items, current)
 }
 
 fn pick_account(owner: HWND, r: RECT, current: usize, labels: &[String]) -> Option<usize> {
-    let mut m = PopupMenu::new();
-    for (i, label) in labels.iter().enumerate() {
-        m.item(i + 1, label, i == current, false);
-    }
-    let (x, y) = menu_under(owner, r);
-    let cmd = track_menu(&m, owner, x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
-    if cmd >= 1 && (cmd as usize) <= labels.len() {
-        Some((cmd - 1) as usize)
-    } else {
-        None
-    }
+    let items: Vec<(String, bool)> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.clone(), i == current))
+        .collect();
+    show_dropdown(owner, r, items, current)
 }
 
 // ---------------------------------------------------------------------------
@@ -4936,6 +5160,22 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
             let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+            let sel0 = POPUP_SELECTED.with(|c| c.get());
+            let open0 = POPUP_OPEN.with(|c| c.get());
+            if sel0 >= 0 && open0 {
+                let row_y0 = px(54) + sel0 * px(POPUP_ROW_H);
+                let in_row = y >= row_y0 && y < row_y0 + px(POPUP_ROW_H);
+                if !in_row {
+                    if POPUP_CONFIRM.with(|c| c.get()) == sel0 {
+                        POPUP_CONFIRM_CLOSING.with(|c| c.set(true));
+                        POPUP_CONFIRM_LAST.with(|c| c.set(None));
+                    }
+                    POPUP_OPEN.with(|c| c.set(false));
+                    POPUP_ANIM_LAST.with(|c| c.set(None));
+                    POPUP_HOVER.with(|c| c.set(-1));
+                    let _ = InvalidateRect(hwnd, null(), 0);
+                }
+            }
             let rr = popup_refresh_rect(rc.right);
             if inside(rr) {
                 restart_worker(core());
@@ -6074,7 +6314,7 @@ unsafe fn register_class(name: &str, proc: WNDPROC, hbr: HBRUSH, cursor: HCURSOR
     let name_w = wide(name);
     let mut wc: WNDCLASSEXW = zeroed();
     wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
-    wc.style = CS_HREDRAW | CS_VREDRAW | if name == CLASS_POPUP { CS_DROPSHADOW } else { 0 };
+    wc.style = CS_HREDRAW | CS_VREDRAW | if name == CLASS_POPUP || name == CLASS_DROPDOWN { CS_DROPSHADOW } else { 0 };
     wc.lpfnWndProc = proc;
     wc.hInstance = hinst;
     wc.hIcon = load_app_icon(false);
@@ -6120,6 +6360,7 @@ fn main() {
         register_class(CLASS_SETTINGS, Some(settings_proc), null_mut(), arrow);
         register_class(CLASS_POPUP, Some(popup_proc), null_mut(), arrow);
         register_class(CLASS_TIP, Some(tip_proc), null_mut(), arrow);
+        register_class(CLASS_DROPDOWN, Some(dropdown_proc), null_mut(), arrow);
 
         let cls = wide(CLASS_CTRL);
         let title = wide("MailDock");
