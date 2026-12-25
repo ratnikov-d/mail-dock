@@ -1,6 +1,4 @@
-use crate::config::{
-    save_state, unix_now, Config, FolderState, PersistedState,
-};
+use crate::config::{lang_en, save_state, tr, unix_now, Account, Config, FolderState, PersistedState};
 use base64::Engine;
 use imap::types::NameAttribute;
 use imap::Session;
@@ -35,23 +33,37 @@ pub struct MailItem {
     pub subject: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct MailSummary {
+    pub account_key: String,
+    pub account_label: String,
+    pub web_url: String,
+    pub raw_folder: String,
+    pub uid: u32,
+    pub date: String,
+    pub from: String,
+    pub subject: String,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Status {
     pub kind: u8,
     pub error: Option<String>,
     pub folder_errors: Vec<String>,
+    pub accounts: usize,
     pub folders: usize,
     pub last_success: i64,
 }
 
 impl Default for Status {
     fn default() -> Self {
-        Self { kind: STATUS_CONNECTING, error: None, folder_errors: Vec::new(), folders: 0, last_success: 0 }
+        Self { kind: STATUS_CONNECTING, error: None, folder_errors: Vec::new(), accounts: 0, folders: 0, last_success: 0 }
     }
 }
 
 pub struct Runtime {
     pub unread: usize,
+    pub latest: Vec<MailSummary>,
     pub recent: Vec<MailItem>,
     pub pending_notify: Vec<MailItem>,
 }
@@ -75,7 +87,12 @@ impl App {
             cfg: Mutex::new(cfg),
             state: Mutex::new(state),
             status: Mutex::new(Status::default()),
-            runtime: Mutex::new(Runtime { unread: 0, recent: Vec::new(), pending_notify: Vec::new() }),
+            runtime: Mutex::new(Runtime {
+                unread: 0,
+                latest: Vec::new(),
+                recent: Vec::new(),
+                pending_notify: Vec::new(),
+            }),
             gen: AtomicU64::new(0),
             ctrl_hwnd: AtomicIsize::new(0),
         })
@@ -104,60 +121,212 @@ pub fn restart_worker(app: &Arc<App>) {
     thread::spawn(move || worker_loop(a, gen));
 }
 
+struct WorkerConn {
+    cfg: Config,
+    key: String,
+    label: String,
+    session: Option<Session<native_tls::TlsStream<TcpStream>>>,
+    first_run: bool,
+}
+
 fn worker_loop(app: Arc<App>, gen: u64) {
     let cfg = app.cfg.lock().unwrap().clone();
     let poll = cfg.poll_seconds.clamp(5, 3600);
+    let accounts: Vec<Account> = cfg.all_accounts().into_iter().filter(|a| a.is_complete()).collect();
+    if accounts.is_empty() {
+        report_error(&app, gen, tr("IMAP-сервер не настроен", "IMAP server is not configured").into());
+        return;
+    }
+    if let Some(first) = accounts.first() {
+        let prefix = first.key();
+        let mut st = app.state.lock().unwrap();
+        let legacy_folders: Vec<(String, FolderState)> = st
+            .folders
+            .iter()
+            .filter(|(k, _)| !k.contains('|'))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let legacy_seen: Vec<(String, i64)> = st
+            .seen
+            .iter()
+            .filter(|(k, _)| k.starts_with("mid:") || k.starts_with("hdr:"))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let mut changed = false;
+        for (k, v) in legacy_folders {
+            let nk = format!("{prefix}{k}");
+            if !st.folders.contains_key(&nk) {
+                st.folders.insert(nk, v);
+                changed = true;
+            }
+        }
+        for (k, v) in legacy_seen {
+            let nk = format!("{prefix}{k}");
+            if !st.seen.contains_key(&nk) {
+                st.seen.insert(nk, v);
+                changed = true;
+            }
+        }
+        if changed {
+            save_state_quiet(&app, &st);
+        }
+    }
+    let mut conns: Vec<WorkerConn> = accounts
+        .into_iter()
+        .map(|a| {
+            let mut c = cfg.clone();
+            c.imap_name = a.name.clone();
+            c.imap_host = a.imap_host.clone();
+            c.imap_port = a.imap_port;
+            c.imap_user = a.imap_user.clone();
+            c.imap_password = a.imap_password.clone();
+            c.folders = a.folders.clone();
+            c.open_url = a.web_url.clone();
+            let label = if !a.name.trim().is_empty() {
+                a.name.trim().to_string()
+            } else if a.imap_user.trim().is_empty() {
+                a.imap_host.trim().to_string()
+            } else {
+                format!("{} ({})", a.imap_user.trim(), a.imap_host.trim())
+            };
+            let key = a.key();
+            let has_state = app
+                .state
+                .lock()
+                .unwrap()
+                .folders
+                .keys()
+                .any(|k| k.starts_with(&key));
+            WorkerConn {
+                cfg: c,
+                key,
+                label,
+                session: None,
+                first_run: !has_state,
+            }
+        })
+        .collect();
+    let notifications_on = cfg.notifications && cfg.notify_mode != "off";
+    let notify_all = notifications_on && cfg.notify_mode == "all";
+    let notify_new = notifications_on && !notify_all;
+    let mut notified_all: HashSet<String> = HashSet::new();
     let mut fails: u32 = 0;
-    let mut session: Option<Session<native_tls::TlsStream<TcpStream>>> = None;
-    let mut first_run = !app.state_path.exists();
     while app.gen.load(Ordering::SeqCst) == gen {
-        if session.is_none() {
-            match connect(&cfg) {
-                Ok(s) => session = Some(s),
-                Err(e) => {
-                    fails += 1;
-                    report_error(&app, gen, e);
-                    if !sleep_interruptible(&app, gen, backoff(poll, fails)) {
-                        return;
+        let mut total_folders = 0usize;
+        let mut total_unread = 0usize;
+        let mut all_errors: Vec<String> = Vec::new();
+        let mut all_latest: Vec<(i64, u32, MailSummary)> = Vec::new();
+        let mut ok_count = 0usize;
+        let mut last_err: Option<String> = None;
+        for c in conns.iter_mut() {
+            if app.gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if is_demo_cfg(&c.cfg) {
+                let (errors, folders, unread, latest) = demo_poll(&c.cfg, &c.key);
+                ok_count += 1;
+                total_folders += folders;
+                total_unread += unread;
+                for e in errors {
+                    all_errors.push(format!("{}: {e}", c.label));
+                }
+                all_latest.extend(latest);
+                continue;
+            }
+            if c.session.is_none() {
+                match connect(&c.cfg) {
+                    Ok(s) => c.session = Some(s),
+                    Err(e) => {
+                        let msg = format!("{}: {e}", c.label);
+                        all_errors.push(msg.clone());
+                        last_err = Some(msg);
+                        continue;
                     }
-                    continue;
+                }
+            }
+            let res = poll_once(&app, gen, &c.cfg, &c.key, c.session.as_mut().unwrap(), &mut c.first_run, notify_new);
+            match res {
+                Ok((errors, count, unread, latest)) => {
+                    ok_count += 1;
+                    total_folders += count;
+                    total_unread += unread;
+                    for e in errors {
+                        all_errors.push(format!("{}: {e}", c.label));
+                    }
+                    all_latest.extend(latest);
+                }
+                Err(e) => {
+                    if let Some(mut old) = c.session.take() {
+                        let _ = old.logout();
+                    }
+                    let msg = format!("{}: {e}", c.label);
+                    all_errors.push(msg.clone());
+                    last_err = Some(msg);
                 }
             }
         }
-        let result = poll_once(&app, gen, &cfg, session.as_mut().unwrap(), &mut first_run);
-        match result {
-            Ok((errors, count)) => {
-                fails = 0;
-                if app.gen.load(Ordering::SeqCst) != gen {
-                    return;
+        if app.gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if ok_count > 0 {
+            fails = 0;
+            if notify_all {
+                let mut items: Vec<MailItem> = Vec::new();
+                for (_, _, m) in &all_latest {
+                    let key = format!("{}|{}|{}", m.account_key, m.raw_folder, m.uid);
+                    if notified_all.insert(key) {
+                        items.push(MailItem {
+                            folder: if m.account_label.trim().is_empty() {
+                                m.raw_folder.clone()
+                            } else {
+                                m.account_label.clone()
+                            },
+                            from: m.from.clone(),
+                            subject: m.subject.clone(),
+                        });
+                    }
                 }
+                if !items.is_empty() {
+                    let mut rt = app.runtime.lock().unwrap();
+                    rt.pending_notify.extend(items);
+                    drop(rt);
+                    post_ui(&app, WM_APP_MAIL);
+                }
+            }
+            all_latest.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+            let latest: Vec<MailSummary> = all_latest
+                .into_iter()
+                .take(cfg.recent_count.clamp(1, 15))
+                .map(|(_, _, m)| m)
+                .collect();
+            {
+                let mut rt = app.runtime.lock().unwrap();
+                rt.unread = total_unread;
+                rt.latest = latest;
+            }
+            {
                 let mut s = app.status.lock().unwrap();
                 s.kind = STATUS_OK;
                 s.error = None;
-                s.folder_errors = errors;
-                s.folders = count;
+                s.folder_errors = all_errors;
+                s.accounts = ok_count;
+                s.folders = total_folders;
                 s.last_success = unix_now();
-                drop(s);
-                post_ui(&app, WM_APP_STATUS);
             }
-            Err(e) => {
-                if let Some(mut old) = session.take() {
-                    let _ = old.logout();
-                }
-                fails += 1;
-                report_error(&app, gen, e);
-                if !sleep_interruptible(&app, gen, backoff(poll, fails)) {
-                    return;
-                }
-                continue;
-            }
+            post_ui(&app, WM_APP_STATUS);
+        } else {
+            fails += 1;
+            report_error(&app, gen, last_err.unwrap_or_else(|| tr("нет подключения", "no connection").into()));
         }
-        if !sleep_interruptible(&app, gen, poll) {
+        let wait = if ok_count > 0 { poll } else { backoff(poll, fails) };
+        if !sleep_interruptible(&app, gen, wait) {
             return;
         }
     }
-    if let Some(mut old) = session.take() {
-        let _ = old.logout();
+    for c in conns.iter_mut() {
+        if let Some(mut old) = c.session.take() {
+            let _ = old.logout();
+        }
     }
 }
 
@@ -191,10 +360,104 @@ fn report_error(app: &App, gen: u64, error: String) {
     post_ui(app, WM_APP_STATUS);
 }
 
+fn is_demo_cfg(cfg: &Config) -> bool {
+    cfg.imap_host.trim().eq_ignore_ascii_case("demo")
+}
+
+fn account_display_label(cfg: &Config) -> String {
+    let n = cfg.imap_name.trim();
+    if !n.is_empty() {
+        return n.to_string();
+    }
+    let u = cfg.imap_user.trim();
+    if !u.is_empty() {
+        return u.to_string();
+    }
+    cfg.imap_host.trim().to_string()
+}
+
+fn demo_folders() -> Vec<String> {
+    let pairs: [(&'static str, &'static str); 30] = [
+        ("INBOX", "INBOX"),
+        ("Новости", "News"),
+        ("Рассылки", "Newsletters"),
+        ("Работа", "Work"),
+        ("Личное", "Personal"),
+        ("Проекты", "Projects"),
+        ("Счета", "Invoices"),
+        ("Заказы", "Orders"),
+        ("Уведомления", "Notifications"),
+        ("Путешествия", "Travel"),
+        ("Семья", "Family"),
+        ("Друзья", "Friends"),
+        ("Покупки", "Shopping"),
+        ("Банк", "Bank"),
+        ("Налоги", "Taxes"),
+        ("Отпуск", "Vacation"),
+        ("Учёба", "Study"),
+        ("Книги", "Books"),
+        ("Кино", "Movies"),
+        ("Музыка", "Music"),
+        ("Спорт", "Sports"),
+        ("Здоровье", "Health"),
+        ("Авто", "Auto"),
+        ("Дом", "Home"),
+        ("Дача", "Country house"),
+        ("Хобби", "Hobby"),
+        ("Архив 2026", "Archive 2026"),
+        ("Архив 2025", "Archive 2025"),
+        ("Спам-тест", "Spam test"),
+        ("Разное", "Misc"),
+    ];
+    pairs.iter().map(|(ru, en)| tr(ru, en).to_string()).collect()
+}
+
+fn demo_poll(cfg: &Config, account_key: &str) -> (Vec<String>, usize, usize, Vec<(i64, u32, MailSummary)>) {
+    let label = account_display_label(cfg);
+    let web_url = cfg.open_url.trim().to_string();
+    let ts_of = |day: u32, hour: i64, min: i64| -> i64 {
+        days_from_civil(2026, 12, day) * 86400 + hour * 3600 + min * 60
+    };
+    let work = cfg.imap_user.trim().to_ascii_lowercase().contains("work");
+    let items: [(&str, &str, &str, i64); 4] = if work {
+        [
+            ("Отдел кадров <hr@company.example>", "График отпусков на 2027 год", "23.12.2026 15:30", ts_of(23, 15, 30)),
+            ("Иван Петров <ivan@company.example>", "Правки к договору поставки", "23.12.2026 13:40", ts_of(23, 13, 40)),
+            ("Бухгалтерия <buh@company.example>", "Счёт на оплату №118", "22.12.2026 17:15", ts_of(22, 17, 15)),
+            ("CRM <crm@company.example>", "Новая заявка с сайта", "22.12.2026 08:50", ts_of(22, 8, 50)),
+        ]
+    } else {
+        [
+            ("Магазин «ТехноМир» <sale@technomir.example>", "Скидка 20% на всё до конца недели", "23.12.2026 15:00", ts_of(23, 15, 0)),
+            ("Анна Смирнова <anna@example.com>", "План встречи на пятницу", "23.12.2026 14:10", ts_of(23, 14, 10)),
+            ("Банк «Северный» <info@bank.example>", "Выписка по счёту за декабрь", "22.12.2026 18:20", ts_of(22, 18, 20)),
+            ("Сервис доставки <noreply@delivery.example>", "Ваш заказ №4821 в пути", "22.12.2026 09:30", ts_of(22, 9, 30)),
+        ]
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, (from, subject, date, ts)) in items.iter().enumerate() {
+        out.push((
+            *ts,
+            i as u32 + 1,
+            MailSummary {
+                account_key: account_key.to_string(),
+                account_label: label.clone(),
+                web_url: web_url.clone(),
+                raw_folder: "INBOX".to_string(),
+                uid: i as u32 + 1,
+                date: date.to_string(),
+                from: from.to_string(),
+                subject: subject.to_string(),
+            },
+        ));
+    }
+    (Vec::new(), demo_folders().len(), items.len(), out)
+}
+
 fn connect(cfg: &Config) -> Result<Session<native_tls::TlsStream<TcpStream>>, String> {
     let host = cfg.imap_host.trim();
     if host.is_empty() {
-        return Err("не указан IMAP-сервер".into());
+        return Err(tr("не указан IMAP-сервер", "IMAP server not specified").into());
     }
     let addrs: Vec<_> = (host, cfg.imap_port)
         .to_socket_addrs()
@@ -278,6 +541,12 @@ fn selectable_folders(cfg: &Config, names: &[imap::types::Name]) -> Vec<Folder> 
 }
 
 pub fn fetch_folders(cfg: &Config) -> Result<Vec<FolderEntry>, String> {
+    if is_demo_cfg(cfg) {
+        return Ok(demo_folders()
+            .into_iter()
+            .map(|name| FolderEntry { name, default_excluded: false })
+            .collect());
+    }
     let mut session = connect(cfg)?;
     let names = match session.list(None, Some("*")) {
         Ok(n) => n,
@@ -312,19 +581,29 @@ fn poll_once<T: Read + Write>(
     app: &App,
     gen: u64,
     cfg: &Config,
+    state_prefix: &str,
     session: &mut Session<T>,
     first_run: &mut bool,
-) -> Result<(Vec<String>, usize), String> {
+    notify_new: bool,
+) -> Result<(Vec<String>, usize, usize, Vec<(i64, u32, MailSummary)>), String> {
     let names = session.list(None, Some("*")).map_err(|e| format!("LIST: {e}"))?;
     let folders = selectable_folders(cfg, &names);
+    let account_key = format!(
+        "{}|{}|",
+        cfg.imap_host.trim().to_ascii_lowercase(),
+        cfg.imap_user.trim().to_ascii_lowercase()
+    );
+    let web_url = cfg.open_url.trim().to_string();
+    let account_label = account_display_label(cfg);
 
     let now = unix_now();
     let mut errors: Vec<String> = Vec::new();
     let mut opened = 0usize;
+    let mut opened_folders: Vec<&Folder> = Vec::new();
 
     for f in &folders {
         if app.gen.load(Ordering::SeqCst) != gen {
-            return Ok((Vec::new(), folders.len()));
+            return Ok((Vec::new(), folders.len(), 0, Vec::new()));
         }
         let mb = match session.examine(&f.raw) {
             Ok(m) => m,
@@ -334,9 +613,11 @@ fn poll_once<T: Read + Write>(
             }
         };
         opened += 1;
+        opened_folders.push(f);
         let uidv = mb.uid_validity.unwrap_or(0);
         let uidnext = mb.uid_next.unwrap_or(0);
-        let st = { app.state.lock().unwrap().folders.get(&f.raw).cloned() };
+        let skey = format!("{state_prefix}{}", f.raw);
+        let st = { app.state.lock().unwrap().folders.get(&skey).cloned() };
 
         let baseline_last = |session: &mut Session<T>| -> Result<u32, String> {
             if uidnext > 0 {
@@ -358,9 +639,9 @@ fn poll_once<T: Read + Write>(
             let last = baseline_last(session)?;
             let mut state = app.state.lock().unwrap();
             if app.gen.load(Ordering::SeqCst) != gen {
-                return Ok((Vec::new(), folders.len()));
+                return Ok((Vec::new(), folders.len(), 0, Vec::new()));
             }
-            state.folders.insert(f.raw.clone(), FolderState { uid_validity: uidv, last_uid: last });
+            state.folders.insert(skey, FolderState { uid_validity: uidv, last_uid: last });
             save_state_quiet(app, &state);
             continue;
         }
@@ -376,8 +657,8 @@ fn poll_once<T: Read + Write>(
             let batch: Vec<u32> = uids.iter().copied().take(MAX_BATCH).collect();
             let infos = fetch_infos(session, &batch)?;
             let last = (if uidnext > 0 { uidnext - 1 } else { 0 }).max(uids.iter().copied().max().unwrap_or(0));
-            if !commit_folder(app, gen, f, uidv, last, infos, now) {
-                return Ok((Vec::new(), folders.len()));
+            if !commit_folder(app, gen, state_prefix, f, uidv, last, infos, now, notify_new) {
+                return Ok((Vec::new(), folders.len(), 0, Vec::new()));
             }
             continue;
         }
@@ -397,21 +678,134 @@ fn poll_once<T: Read + Write>(
         let batch: Vec<u32> = cand.iter().copied().take(MAX_BATCH).collect();
         let infos = fetch_infos(session, &batch)?;
         let new_last = *batch.last().unwrap_or(&last);
-        if !commit_folder(app, gen, f, uidv, new_last, infos, now) {
-            return Ok((Vec::new(), folders.len()));
+        if !commit_folder(app, gen, state_prefix, f, uidv, new_last, infos, now, notify_new) {
+            return Ok((Vec::new(), folders.len(), 0, Vec::new()));
         }
     }
 
     if !errors.is_empty() {
         if let Err(e) = session.noop() {
-            return Err(format!("соединение потеряно: {e}"));
+            return Err(if lang_en() {
+                format!("connection lost: {e}")
+            } else {
+                format!("соединение потеряно: {e}")
+            });
         }
     }
     if opened == 0 && !folders.is_empty() {
-        return Err(format!("не удалось открыть папки: {}", errors.join("; ")));
+        return Err(if lang_en() {
+            format!("failed to open folders: {}", errors.join("; "))
+        } else {
+            format!("не удалось открыть папки: {}", errors.join("; "))
+        });
+    }
+    let limit = cfg.recent_count.clamp(1, 15);
+    let mut unread_total = 0usize;
+    let mut all_latest: Vec<(i64, u32, MailSummary)> = Vec::new();
+    for f in &opened_folders {
+        if app.gen.load(Ordering::SeqCst) != gen {
+            return Ok((Vec::new(), folders.len(), 0, Vec::new()));
+        }
+        match session.examine(&f.raw) {
+            Ok(_) => {
+                match session.uid_search("UNSEEN") {
+                    Ok(set) => {
+                        let mut uids: Vec<u32> = set.into_iter().collect();
+                        unread_total += uids.len();
+                        uids.sort_unstable();
+                        let start = uids.len().saturating_sub(limit);
+                        let batch: Vec<u32> = uids[start..].to_vec();
+                        if !batch.is_empty() {
+                            if let Ok(infos) = fetch_infos(session, &batch) {
+                                for (uid, info) in infos {
+                                    let (ts, date) = parse_mail_date(&info.date);
+                                    all_latest.push((
+                                        ts,
+                                        uid,
+                                        MailSummary {
+                                            account_key: account_key.clone(),
+                                            account_label: account_label.clone(),
+                                            web_url: web_url.clone(),
+                                            raw_folder: f.raw.clone(),
+                                            uid,
+                                            date,
+                                            from: info.from,
+                                            subject: info.subject,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: UNSEEN: {e}", f.name)),
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", f.name)),
+        }
     }
     *first_run = false;
-    Ok((errors, folders.len()))
+    Ok((errors, folders.len(), unread_total, all_latest))
+}
+
+pub fn mark_read(cfg: &Config, raw_folder: &str, uid: u32) -> Result<(), String> {
+    if is_demo_cfg(cfg) {
+        return Ok(());
+    }
+    let mut session = connect(cfg)?;
+    let res = (|| -> Result<(), String> {
+        session.select(raw_folder).map_err(|e| format!("SELECT: {e}"))?;
+        session
+            .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+            .map_err(|e| format!("STORE: {e}"))?;
+        Ok(())
+    })();
+    let _ = session.logout();
+    res
+}
+
+pub fn delete_message(cfg: &Config, raw_folder: &str, uid: u32) -> Result<(), String> {
+    if is_demo_cfg(cfg) {
+        return Ok(());
+    }
+    let mut session = connect(cfg)?;
+    let res = (|| -> Result<(), String> {
+        let uid_s = uid.to_string();
+        let names = session.list(None, Some("*")).map_err(|e| format!("LIST: {e}"))?;
+        let mut trash: Option<String> = None;
+        for n in names.iter() {
+            let raw = n.name().to_string();
+            if raw == raw_folder {
+                continue;
+            }
+            let name = imap_utf7_decode(&raw);
+            let special = n
+                .attributes()
+                .iter()
+                .any(|a| matches!(a, NameAttribute::Custom(c) if c.eq_ignore_ascii_case("\\Trash")));
+            let lname = name.to_lowercase();
+            let by_name = matches!(
+                lname.as_str(),
+                "trash" | "корзина" | "удалённые" | "удаленные" | "deleted messages" | "deleted items"
+            );
+            if special || by_name {
+                trash = Some(raw);
+                break;
+            }
+        }
+        session.select(raw_folder).map_err(|e| format!("SELECT: {e}"))?;
+        if let Some(tr) = trash {
+            session.uid_copy(&uid_s, &tr).map_err(|e| format!("COPY: {e}"))?;
+        }
+        session
+            .uid_store(&uid_s, "+FLAGS (\\Deleted)")
+            .map_err(|e| format!("STORE: {e}"))?;
+        if session.uid_expunge(&uid_s).is_err() {
+            session.expunge().map_err(|e| format!("EXPUNGE: {e}"))?;
+        }
+        Ok(())
+    })();
+    let _ = session.logout();
+    res
 }
 
 fn fetch_infos<T: Read + Write>(session: &mut Session<T>, uids: &[u32]) -> Result<Vec<(u32, HeaderInfo)>, String> {
@@ -435,11 +829,13 @@ fn fetch_infos<T: Read + Write>(session: &mut Session<T>, uids: &[u32]) -> Resul
 fn commit_folder(
     app: &App,
     gen: u64,
+    state_prefix: &str,
     folder: &Folder,
     uidv: u32,
     last_uid: u32,
     infos: Vec<(u32, HeaderInfo)>,
     now: i64,
+    notify_new: bool,
 ) -> bool {
     let mut state = app.state.lock().unwrap();
     if app.gen.load(Ordering::SeqCst) != gen {
@@ -447,16 +843,18 @@ fn commit_folder(
     }
     let mut msgs: Vec<MailItem> = Vec::new();
     for (_uid, info) in infos {
-        let key = dedup_key(&info);
+        let key = format!("{state_prefix}{}", dedup_key(&info));
         if state.seen.contains_key(&key) {
             continue;
         }
         state.seen.insert(key, now);
         msgs.push(MailItem { folder: folder.name.clone(), from: info.from, subject: info.subject });
     }
-    state.folders.insert(folder.raw.clone(), FolderState { uid_validity: uidv, last_uid });
+    state
+        .folders
+        .insert(format!("{state_prefix}{}", folder.raw), FolderState { uid_validity: uidv, last_uid });
     if !msgs.is_empty() {
-        deliver(app, gen, msgs);
+        deliver(app, gen, msgs, notify_new);
     }
     prune_seen(&mut state.seen, now);
     save_state_quiet(app, &state);
@@ -479,17 +877,18 @@ fn prune_seen(seen: &mut HashMap<String, i64>, now: i64) {
     }
 }
 
-fn deliver(app: &App, gen: u64, msgs: Vec<MailItem>) {
+fn deliver(app: &App, gen: u64, msgs: Vec<MailItem>, notify_new: bool) {
     let mut rt = app.runtime.lock().unwrap();
     if app.gen.load(Ordering::SeqCst) != gen {
         return;
     }
-    rt.unread += msgs.len();
     for m in &msgs {
         rt.recent.insert(0, m.clone());
     }
     rt.recent.truncate(20);
-    rt.pending_notify.extend(msgs);
+    if notify_new {
+        rt.pending_notify.extend(msgs);
+    }
     drop(rt);
     post_ui(app, WM_APP_MAIL);
 }
@@ -549,11 +948,11 @@ fn parse_header_info(raw: &[u8]) -> HeaderInfo {
     HeaderInfo {
         from: {
             let v = text("from");
-            if v.is_empty() { "(без отправителя)".into() } else { v }
+            if v.is_empty() { tr("(без отправителя)", "(no sender)").into() } else { v }
         },
         subject: {
             let v = text("subject");
-            if v.is_empty() { "(без темы)".into() } else { v }
+            if v.is_empty() { tr("(без темы)", "(no subject)").into() } else { v }
         },
         date: text("date"),
         message_id: text("message-id"),
@@ -750,9 +1149,72 @@ fn imap_date_days_ago(days_ago: i64) -> String {
     format!("{:02}-{}-{:04}", d, MONTHS[(m - 1) as usize], y)
 }
 
+fn month_num(tok: &str) -> Option<u32> {
+    match tok.get(..3)?.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = m as i64 + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_mail_date(raw: &str) -> (i64, String) {
+    let toks: Vec<&str> = raw.split_whitespace().collect();
+    for (i, tok) in toks.iter().enumerate() {
+        let Some(mon) = month_num(tok) else {
+            continue;
+        };
+        if i == 0 || i + 2 >= toks.len() {
+            continue;
+        }
+        let Ok(day) = toks[i - 1].trim_end_matches(',').parse::<u32>() else {
+            continue;
+        };
+        let Ok(year) = toks[i + 1].parse::<i64>() else {
+            continue;
+        };
+        let mut hm = toks[i + 2].split(':');
+        let (Some(h), Some(mi)) = (
+            hm.next().and_then(|x| x.parse::<u32>().ok()),
+            hm.next().and_then(|x| x.parse::<u32>().ok()),
+        ) else {
+            continue;
+        };
+        let ts = days_from_civil(year, mon, day) * 86400 + (h as i64) * 3600 + (mi as i64) * 60;
+        return (ts, format!("{:02}.{:02}.{:04} {:02}:{:02}", day, mon, year, h, mi));
+    }
+    let fallback: String = raw.trim().chars().take(24).collect();
+    (0, fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_date_format() {
+        assert_eq!(parse_mail_date("Wed, 25 Dec 2026 14:30:00 +0300").1, "25.12.2026 14:30");
+        assert_eq!(parse_mail_date("5 Jan 2026 09:05:00 +0000").1, "05.01.2026 09:05");
+    }
 
     #[test]
     fn mutf7_roundtrip() {
